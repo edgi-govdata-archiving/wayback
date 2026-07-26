@@ -7,7 +7,7 @@ In Development
 
 - Added a “funding” link to the project’s PyPI listing. You can donate to EDGI’s work (including this project) at https://envirodatagov.org/donate/. (:issue:`222`)
 
-- Transient server disconnections (e.g. ``ConnectionResetError``, ``RemoteDisconnected``) during a request are now retried with backoff like other retryable errors, instead of being raised immediately. Retryability of wrapped connection errors is determined by checking the underlying exception types rather than string matching, and giving up on a non-retryable exception is now logged.
+- Transient server disconnections (e.g. ``ConnectionResetError``, ``http.client.RemoteDisconnected``) during a request are now retried with backoff like other retryable errors, instead of being raised immediately. Whether a connection error is retryable is now determined by checking the types of the exceptions it wraps rather than by string matching. (:issue:`216`)
 
 
 v0.5.1 (2026-06-19)
