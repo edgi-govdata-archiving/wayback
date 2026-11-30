@@ -27,7 +27,6 @@ from requests.exceptions import (
     RetryError,
     Timeout,
 )
-from socket import gaierror
 import time
 from urllib.parse import urljoin, urlparse
 from urllib3.connectionpool import HTTPConnectionPool
@@ -470,25 +469,16 @@ class WaybackSession(_utils.DisableAfterCloseSession, requests.Session):
             # more detailed errors from urllib3 (which may wrap even
             # lower-level errors), so we need to look through the chain of
             # wrapped exceptions to determine whether the error is retryable.
-            stack = _utils.iterate_wrapped_exceptions(error)
-            for wrapped in stack:
-                if isinstance(wrapped, NewConnectionError):
-                    # We couldn't connect at all. There are a variety of cases
-                    # and subclasses here that we mostly want to retry, but
-                    # this also includes DNS errors, which we do not.
-                    #
-                    # urllib3 v2.x has a subclass called NameResolutionError
-                    # for DNS problems, but v1.x only has the more generic
-                    # NewConnectionError. However, both wrap the underlying
-                    # socket address error, so we can look for that.
-                    if isinstance(next(stack), gaierror):
-                        return False
-                    else:
-                        return True
-                elif isinstance(wrapped, ConnectionResetError):
-                    # A network connection was made, but it was reset or hung
-                    # up on early. There are a bunch of subclasses and we want
-                    # to cover them all.
+            for wrapped in _utils.iterate_wrapped_exceptions(error):
+                if isinstance(wrapped, (ConnectionResetError, NewConnectionError)):
+                    # Note that `NewConnectionError` includes DNS errors, which
+                    # are only sometimes worth retrying. But parsing those
+                    # different urllib3 versions and system socket versions is
+                    # complicated (Some BSD vs. Linux vs. Windows, etc. have
+                    # different error constants and ways of categorizing
+                    # address errors). For now, we just let them all retry.
+                    # If/when we expand built-in support to more memento hosts,
+                    # this might become more important.
                     return True
 
         return False
