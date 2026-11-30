@@ -802,6 +802,22 @@ class TestWaybackSession:
             )
         )
 
+    def test_should_not_retry_dns_errors(self):
+        """
+        DNS lookup should already be retried and better managed at the OS level.
+        The shape of this exception is different depending on the version of
+        urllib3 and requests in play.
+        """
+        # The shape of this exception chain is different depending on the
+        # version of urllib3 and requests in play, so just trigger a real one
+        # instead of simulating it.
+        session = WaybackSession()
+        with pytest.raises(requests.exceptions.ConnectionError) as error:
+            request = session.prepare_request(requests.Request('GET', 'https://epa.invalid/'))
+            requests.Session.send.__call__(session, request)
+
+        assert not session.should_retry_error(error)
+
     def test_should_not_retry_unknown_requests_connection_errors(self):
         """
         Requests's ``ConnectionError`` class can wind up wrapping all kinds of
