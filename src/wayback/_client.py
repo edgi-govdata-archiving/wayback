@@ -469,7 +469,7 @@ class WaybackSession(_utils.DisableAfterCloseSession, requests.Session):
             # more detailed errors from urllib3 (which may wrap even
             # lower-level errors), so we need to look through the chain of
             # wrapped exceptions to determine whether the error is retryable.
-            for wrapped in _utils.iterate_wrapped_exceptions(error):
+            for wrapped in _utils.unwrap_exceptions(error):
                 if isinstance(wrapped, (ConnectionResetError, NewConnectionError)):
                     # Note that `NewConnectionError` includes DNS errors, which
                     # are only sometimes worth retrying. But parsing those

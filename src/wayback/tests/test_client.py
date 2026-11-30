@@ -673,10 +673,9 @@ def return_timeout(self, *args, **kwargs) -> requests.Response:
 
 def chain_exceptions(*errors):
     """
-    Link the given exceptions together via ``__context__`` the same way
-    requests and urllib3 do -- by raising each one while the previous one is
-    still being handled. Exceptions should be listed innermost first, and the
-    outermost one is returned.
+    Link the given exceptions together via ``__context__`` in order to simulate
+    the way one module might wrap exceptions coming from a lower-level module
+    it uses. Exceptions should be listed innermost/deepest first.
 
     Usage:
     >>> chain_exceptions(ConnectionResetError(54, 'Connection reset by peer'),
