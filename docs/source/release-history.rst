@@ -7,6 +7,8 @@ In Development
 
 - Added a “funding” link to the project’s PyPI listing. You can donate to EDGI’s work (including this project) at https://envirodatagov.org/donate/. (:issue:`222`)
 
+- Refactored how connection errors are checked and retried to make them more accurate across multiple urllib3 versions. More types of connection errors should now be retried automatically. (:issue:`216`)
+
 
 v0.5.1 (2026-06-19)
 -------------------

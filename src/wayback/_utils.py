@@ -5,10 +5,9 @@ import email.utils
 import logging
 import re
 import requests
-import requests.adapters
 import threading
 import time
-from typing import Union
+from typing import Generator, Union
 import urllib.parse
 from .exceptions import SessionClosedError
 
@@ -214,6 +213,27 @@ def set_memento_url_mode(url, mode):
     """
     captured_url, timestamp, _ = memento_url_data(url)
     return format_memento_url(captured_url, timestamp, mode)
+
+
+def unwrap_exceptions(error: BaseException) -> Generator[BaseException, None, None]:
+    """
+    Iterate over an exception and each exception it wraps, i.e. the chain of
+    exceptions linked by ``__cause__`` (explicit chaining, as in
+    ``raise x from y``) or ``__context__`` (implicit chaining, when an
+    exception is raised while another is being handled).
+
+    Parameters
+    ----------
+    error : BaseException
+
+    Yields
+    ------
+    BaseException
+    """
+    current: BaseException | None = error
+    while current is not None:
+        yield current
+        current = current.__cause__ or current.__context__
 
 
 class RateLimit:

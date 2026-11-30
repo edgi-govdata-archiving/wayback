@@ -30,7 +30,12 @@ from requests.exceptions import (
 import time
 from urllib.parse import urljoin, urlparse
 from urllib3.connectionpool import HTTPConnectionPool
-from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, ReadTimeoutError
+from urllib3.exceptions import (
+    ConnectTimeoutError,
+    MaxRetryError,
+    NewConnectionError,
+    ReadTimeoutError,
+)
 from warnings import warn
 from . import _utils, __version__
 from ._models import CdxRecord, Memento, Mode
@@ -461,15 +466,20 @@ class WaybackSession(_utils.DisableAfterCloseSession, requests.Session):
             return True
         elif isinstance(error, ConnectionError):
             # ConnectionErrors from requests actually wrap a whole family of
-            # more detailed errors from urllib3, so we need to do some string
-            # checking to determine whether the error is retryable.
-            text = str(error)
-            # NOTE: we have also seen this, which may warrant retrying:
-            # `requests.exceptions.ConnectionError: ('Connection aborted.',
-            # RemoteDisconnected('Remote end closed connection without
-            # response'))`
-            if 'NewConnectionError' in text or 'Max retries' in text:
-                return True
+            # more detailed errors from urllib3 (which may wrap even
+            # lower-level errors), so we need to look through the chain of
+            # wrapped exceptions to determine whether the error is retryable.
+            for wrapped in _utils.unwrap_exceptions(error):
+                if isinstance(wrapped, (ConnectionResetError, NewConnectionError)):
+                    # Note that `NewConnectionError` includes DNS errors, which
+                    # are only sometimes worth retrying. But parsing those
+                    # different urllib3 versions and system socket versions is
+                    # complicated (Some BSD vs. Linux vs. Windows, etc. have
+                    # different error constants and ways of categorizing
+                    # address errors). For now, we just let them all retry.
+                    # If/when we expand built-in support to more memento hosts,
+                    # this might become more important.
+                    return True
 
         return False
 

@@ -1,7 +1,9 @@
 from datetime import date, datetime, timezone, timedelta
 from itertools import islice
+from http.client import RemoteDisconnected
 from pathlib import Path
 import time
+import urllib3
 import pytest
 import requests
 from unittest import mock
@@ -669,8 +671,34 @@ def return_timeout(self, *args, **kwargs) -> requests.Response:
     return res
 
 
+def chain_exceptions(*errors):
+    """
+    Link the given exceptions together via ``__context__`` in order to simulate
+    the way one module might wrap exceptions coming from a lower-level module
+    it uses. Exceptions should be listed innermost/deepest first.
+
+    Usage:
+    >>> chain_exceptions(ConnectionResetError(54, 'Connection reset by peer'),
+    >>>                  urllib3.exceptions.ProtocolError('Connection aborted.'),
+    >>>                  requests.exceptions.ConnectionError('Connection aborted.'))
+    """
+    result = None
+    for error in errors:
+        if result is not None:
+            try:
+                raise result
+            except BaseException:
+                try:
+                    raise error
+                except BaseException as chained:
+                    error = chained
+        result = error
+
+    return result
+
+
 class TestWaybackSession:
-    def test_request_retries(self, requests_mock):
+    def test_retries_bad_responses(self, requests_mock):
         requests_mock.get(
             'http://test.com',
             [
@@ -685,7 +713,7 @@ class TestWaybackSession:
 
         session.close()
 
-    def test_stops_after_given_retries(self, requests_mock):
+    def test_stops_after_given_number_of_retries(self, requests_mock):
         requests_mock.get(
             'http://test.com',
             [
@@ -706,6 +734,98 @@ class TestWaybackSession:
         session = WaybackSession(retries=1, backoff=0.1)
         response = session.request('GET', 'http://test.com')
         assert response.status_code == 400
+
+    def test_retries_connection_exceptions(self, requests_mock):
+        """
+        Retries should also work for some types lower-level networking errors.
+        """
+        reset_error = chain_exceptions(
+            ConnectionResetError(54, 'Connection reset by peer'),
+            urllib3.exceptions.ProtocolError('Connection aborted.'),
+            requests.exceptions.ConnectionError('Connection aborted.'),
+        )
+        requests_mock.get('http://test.com', [{'exc': reset_error}, {'text': 'good', 'status_code': 200}])
+        session = WaybackSession(retries=1, backoff=0.1)
+        response = session.request('GET', 'http://test.com')
+        assert response.status_code == 200
+
+    def test_should_retry_connection_resets(self):
+        session = WaybackSession()
+        assert session.should_retry_error(
+            chain_exceptions(
+                ConnectionResetError(54, 'Connection reset by peer'),
+                urllib3.exceptions.ProtocolError('Connection aborted.'),
+                requests.exceptions.ConnectionError('Connection aborted.'),
+            )
+        )
+
+    def test_should_retry_early_disconnections(self):
+        session = WaybackSession()
+        assert session.should_retry_error(
+            chain_exceptions(
+                RemoteDisconnected('Remote end closed connection without response'),
+                urllib3.exceptions.ProtocolError('Connection aborted.'),
+                requests.exceptions.ConnectionError('Connection aborted.'),
+            )
+        )
+
+    def test_should_retry_refused_connections(self):
+        session = WaybackSession()
+        assert session.should_retry_error(
+            chain_exceptions(
+                ConnectionRefusedError(61, 'Connection refused'),
+                urllib3.exceptions.NewConnectionError(None, 'Failed to establish a new connection'),
+                urllib3.exceptions.MaxRetryError(None, 'http://test.com'),
+                requests.exceptions.ConnectionError('Max retries exceeded'),
+            )
+        )
+
+    def test_should_not_retry_connection_pool_errors(self):
+        """
+        It should be hard to wind up in a situation where the connection pool
+        itself is broken or prematurely closed, but we should not retry this.
+        """
+        session = WaybackSession()
+        # TODO: consider manually triggering this for real instead:
+        # adapter = session.adapters.get('https://')
+        # request = session.prepare_request(requests.Request('GET', 'https://epa.gov/'))
+        # pool = adapter.get_connection_with_tls_context(request, True)
+        # pool.close()
+        # session.send(request)
+        assert not session.should_retry_error(
+            chain_exceptions(
+                urllib3.exceptions.ClosedPoolError(None, 'Pool is closed.'),
+                requests.exceptions.ConnectionError(
+                    "HTTPSConnectionPool(host='epa.gov', port=443): Pool is closed."
+                ),
+            )
+        )
+
+    def test_should_not_retry_dns_errors(self):
+        """
+        DNS lookup should already be retried and better managed at the OS level.
+        The shape of this exception is different depending on the version of
+        urllib3 and requests in play.
+        """
+        # The shape of this exception chain is different depending on the
+        # version of urllib3 and requests in play, so just trigger a real one
+        # instead of simulating it.
+        session = WaybackSession()
+        with pytest.raises(requests.exceptions.ConnectionError) as error:
+            request = session.prepare_request(requests.Request('GET', 'https://epa.invalid/'))
+            requests.Session.send.__call__(session, request)
+
+        assert not session.should_retry_error(error)
+
+    def test_should_not_retry_unknown_requests_connection_errors(self):
+        """
+        Requests's ``ConnectionError`` class can wind up wrapping all kinds of
+        underlying errors, and should not always be retried.
+        """
+        session = WaybackSession()
+        assert not session.should_retry_error(
+            requests.exceptions.ConnectionError('something entirely unrecognized')
+        )
 
     def test_raises_rate_limit_error(self, requests_mock):
         requests_mock.get('http://test.com', [WAYBACK_RATE_LIMIT_ERROR])
