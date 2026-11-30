@@ -230,7 +230,7 @@ def unwrap_exceptions(error: BaseException) -> Generator[BaseException, None, No
     ------
     BaseException
     """
-    current = error
+    current: BaseException | None = error
     while current is not None:
         yield current
         current = current.__cause__ or current.__context__
