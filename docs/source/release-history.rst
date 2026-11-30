@@ -7,7 +7,7 @@ In Development
 
 - Added a “funding” link to the project’s PyPI listing. You can donate to EDGI’s work (including this project) at https://envirodatagov.org/donate/. (:issue:`222`)
 
-- Transient server disconnections (e.g. ``ConnectionResetError``, ``http.client.RemoteDisconnected``) during a request are now retried with backoff like other retryable errors, instead of being raised immediately. Whether a connection error is retryable is now determined by checking the types of the exceptions it wraps rather than by string matching. (:issue:`216`)
+- Refactored how connection errors are checked and retried to make them more accurate across multiple urllib3 versions. More types of connection errors should now be retried automatically. (:issue:`216`)
 
 
 v0.5.1 (2026-06-19)
