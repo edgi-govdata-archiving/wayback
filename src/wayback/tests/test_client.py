@@ -811,11 +811,11 @@ class TestWaybackSession:
         # version of urllib3 and requests in play, so just trigger a real one
         # instead of simulating it.
         session = WaybackSession()
-        with pytest.raises(requests.exceptions.ConnectionError) as error:
+        with pytest.raises(requests.exceptions.ConnectionError) as info:
             request = session.prepare_request(requests.Request('GET', 'https://epa.invalid/'))
             requests.Session.send.__call__(session, request)
 
-        assert not session.should_retry_error(error)
+        assert not session.should_retry_error(info.value)
 
     def test_should_not_retry_unknown_requests_connection_errors(self):
         """
