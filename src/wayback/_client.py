@@ -19,6 +19,7 @@ import hashlib
 import logging
 import re
 import requests
+import requests.adapters
 from requests.exceptions import (
     ChunkedEncodingError,
     ConnectionError,
@@ -28,14 +29,15 @@ from requests.exceptions import (
     Timeout,
 )
 import time
+from typing import Optional
 from urllib.parse import urljoin, urlparse
-from urllib3.connectionpool import HTTPConnectionPool
 from urllib3.exceptions import (
     ConnectTimeoutError,
     MaxRetryError,
     NewConnectionError,
     ReadTimeoutError,
 )
+import urllib3.response
 from warnings import warn
 from . import _utils, __version__
 from ._models import CdxRecord, Memento, Mode
@@ -219,66 +221,111 @@ def clean_memento_links(links, mode):
     return result
 
 
-#####################################################################
-# HACK: handle malformed Content-Encoding headers from Wayback.
-# When you send `Accept-Encoding: gzip` on a request for a memento, Wayback
-# will faithfully gzip the response body. However, if the original response
-# from the web server that was snapshotted was gzipped, Wayback screws up the
-# `Content-Encoding` header on the memento response, leading any HTTP client to
-# *not* decompress the gzipped body. Wayback folks have no clear timeline for
-# a fix, hence the workaround here.
-#
-# More info in this issue:
-# https://github.com/edgi-govdata-archiving/web-monitoring-processing/issues/309
-#
-# Example broken Wayback URL:
-# http://web.archive.org/web/20181023233237id_/http://cwcgom.aoml.noaa.gov/erddap/griddap/miamiacidification.graph
-#
-if hasattr(HTTPConnectionPool, 'ResponseCls'):
-    # urllib3 v1.x:
-    #
-    # This subclass of urllib3's response class identifies the malformed headers
-    # and repairs them before instantiating the actual response object, so when
-    # it reads the body, it knows to decode it correctly.
-    #
-    # See what we're overriding from urllib3:
-    # https://github.com/urllib3/urllib3/blob/a6ec68a5c5c5743c59fe5c62c635c929586c429b/src/urllib3/response.py#L499-L526
-    class WaybackResponse(HTTPConnectionPool.ResponseCls):  # type: ignore[name-defined]
-        @classmethod
-        def from_httplib(cls, httplib_response, **response_kwargs):
-            headers = httplib_response.msg
-            pairs = headers.items()
-            if ('content-encoding', '') in pairs and ('Content-Encoding', 'gzip') in pairs:
-                del headers['content-encoding']
-                headers['Content-Encoding'] = 'gzip'
-            return super().from_httplib(httplib_response, **response_kwargs)
+# Maybe a better implementation that just looks for the magic bytes.
+class MaybeGzipDecoder(urllib3.response.GzipDecoder):
+    """
+    A response decoder for urllib3 that attempts to determine if content is
+    gzipped and, if so, decode it as such. Otherwise it does not decoding at
+    all and passes back the input bytes unaltered.
+    """
 
-    HTTPConnectionPool.ResponseCls = WaybackResponse  # type: ignore[name-defined]
-else:
-    # urllib3 v2.x:
-    #
-    # Unfortunately, we can't wrap the `HTTPConnection.getresponse` method in
-    # urllib3 v2, since it may have read the response body before returning. So
-    # we patch the HTTPHeaderDict class instead.
-    from urllib3._collections import HTTPHeaderDict as Urllib3HTTPHeaderDict
+    def __init__(self, *args, url: Optional[str] = None, **kwargs) -> None:
+        self._url = url
+        self._fallback_buffer = b''
+        self._should_decode: Optional[bool] = None
+        super().__init__(*args, **kwargs)
 
-    _urllib3_header_init = Urllib3HTTPHeaderDict.__init__
-
-    def _new_header_init(self, headers=None, **kwargs):
-        if headers:
-            if isinstance(headers, (Urllib3HTTPHeaderDict, dict)):
-                pairs = list(headers.items())
+    # Note the urllib3 v1 and v2 signatures are slightly different here, and
+    # the *args, **kwargs handle that. Luckily we don't need to care about the
+    # new args for what we're doing here.
+    def decompress(self, data: bytes, *args, **kwargs) -> bytes:
+        if self._should_decode is None:
+            self._fallback_buffer += data
+            if len(self._fallback_buffer) >= 2:
+                self._should_decode = self._fallback_buffer[:2] == b'\x1f\x8b'
+                raw_data = self._fallback_buffer
+                self._fallback_buffer = b''
+                if self._should_decode:
+                    return super().decompress(raw_data, **kwargs)
+                else:
+                    logger.warning(
+                        'Response with "content-encoding gzip" header does not appear to be gzip-encoded: "%s"',
+                        self._url or '<unknown url>',
+                    )
+                    return raw_data
             else:
-                pairs = list(headers)
-            if ('content-encoding', '') in pairs and ('Content-Encoding', 'gzip') in pairs:
-                headers = [pair for pair in pairs if pair[0].lower() != 'content-encoding']
-                headers.append(('Content-Encoding', 'gzip'))
+                return b''
+        elif self._should_decode:
+            return super().decompress(data, **kwargs)
+        else:
+            return data
 
-        return _urllib3_header_init(self, headers, **kwargs)
+    def flush(self) -> bytes:
+        if self._should_decode or self._should_decode is None:
+            buffered = b''
+            if self._fallback_buffer:
+                buffered = super().decompress(self._fallback_buffer, 1024)
+            return buffered + super().flush()
+        else:
+            return self._fallback_buffer
 
-    Urllib3HTTPHeaderDict.__init__ = _new_header_init  # type: ignore[method-assign]
-# END HACK
-#####################################################################
+
+class WaybackRequestsAdapter(requests.adapters.HTTPAdapter):
+    """
+    Requests HTTP adapter that can handle malformed response data from the
+    Wayback Machine. This cleans up several situations where Wayback sometimes
+    has malformed records of gzipped responses, and replays them poorly.
+    """
+
+    def build_response(
+        self, req: requests.PreparedRequest, resp: urllib3.response.HTTPResponse
+    ) -> requests.Response:
+        if 'vcr.' in resp.__class__.__module__:
+            return super().build_response(req, resp)
+
+        # When you send `Accept-Encoding: gzip` on a request for a memento,
+        # Wayback will faithfully gzip the response body. However, some records
+        # are malformed such that the responds winds up including two
+        # `content-encoding` headers, with the first one blank. This leads most
+        # clients to not decompress the gzipped body. Cleaning up these headers
+        # helps us get the right results.
+        #
+        # More info in this issue:
+        # https://github.com/edgi-govdata-archiving/web-monitoring-processing/issues/309
+        #
+        # Example broken Wayback URL:
+        # http://web.archive.org/web/20181023233237id_/http://cwcgom.aoml.noaa.gov/erddap/griddap/miamiacidification.graph
+        if resp.headers.getlist('content-encoding') == ['', 'gzip']:
+            resp.headers.discard('content-encoding')
+            resp.headers.add('content-encoding', 'gzip')
+
+        # Wayback has some other malformed records where the original response
+        # was gzipped, the record includes a gzip header, but the body is saved
+        # in decompressed form. In the `original` (or `id_`) playback mode,
+        # this leads to response with a gzip header but a non-gzipped body.
+        #
+        # To handle this, we preset the decoder on responses with gzip headers
+        # so that it uses our own custom decoder, which will try to Un-gzip the
+        # body, and fall back no decoding if it looks like the body is not
+        # actually gzipped.
+        #
+        # Requests doesn't give you a way to read without decoding (the
+        # content-encoding/compression; you *can* read without decoding text),
+        # and urllib3 doesn't give you a nice way to set the decoder. In pure
+        # urllib3, you'd read without decoding, and run that through your own
+        # decoder before doing anything with it. But requests doesn't have any
+        # good hook to get in the middle, so we can either do this or swizzle
+        # the urllib3 response object's `read()` method, which is ultimately
+        # more complicated.
+        #
+        # Example broken Wayback URLs:
+        # https://web.archive.org/web/20260805021405id_/https://www.census.gov/naics/
+        # https://web.archive.org/web/20260806182416id_/https://www.ncei.noaa.gov/archive
+        # https://web.archive.org/web/20260811174019id_/https://www.fda.gov/safety/recalls-market-withdrawals-safety-alerts
+        if resp.headers.get('content-encoding', '').lower() == 'gzip':
+            resp._decoder = MaybeGzipDecoder(url=resp.geturl())
+
+        return super().build_response(req, resp)
 
 
 class WaybackSession(_utils.DisableAfterCloseSession, requests.Session):
@@ -389,6 +436,7 @@ class WaybackSession(_utils.DisableAfterCloseSession, requests.Session):
         # get more fancy with log filtering, since we *expect* lots of retries
         # with Wayback's APIs, but urllib3 logs a warning on every retry:
         # https://github.com/urllib3/urllib3/blob/5b047b645f5f93900d5e2fc31230848c25eb1f5f/src/urllib3/connectionpool.py#L730-L737
+        self.reset()
 
     # Customize the built-in `send()` with retryability and rate limiting.
     def send(self, request: requests.PreparedRequest, **kwargs):
@@ -507,8 +555,8 @@ class WaybackSession(_utils.DisableAfterCloseSession, requests.Session):
         self.close(disable=False)
         # Re-build the standard adapters. See:
         # https://github.com/kennethreitz/requests/blob/v2.22.0/requests/sessions.py#L415-L418
-        self.mount('https://', requests.adapters.HTTPAdapter())
-        self.mount('http://', requests.adapters.HTTPAdapter())
+        self.mount('https://', WaybackRequestsAdapter())
+        self.mount('http://', WaybackRequestsAdapter())
 
 
 # TODO: add retry, backoff, cross_thread_backoff, and rate_limit options that
