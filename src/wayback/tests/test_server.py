@@ -21,7 +21,7 @@ class BadWebServer:
     def start(self) -> tuple:
         self.socket.bind(('127.0.0.1', 0))
         self.address = self.socket.getsockname()
-        self.handler_thread = threading.Thread(target=self.handle_traffic)
+        self.handler_thread = threading.Thread(target=self.handle_traffic, daemon=True)
         self.handler_thread.start()
         return self.address
 
@@ -104,12 +104,18 @@ class EarlyDisconnectServer(BadWebServer):
             except (ConnectionAbortedError, OSError):
                 break
 
-            connection.shutdown(socket.SHUT_WR)
+            try:
+                connection.shutdown(socket.SHUT_WR)
+            except OSError:
+                ...
 
-            # Have to drain the connection of data already on the wire in order
-            # to guarantee we don't wind up sending a reset to the client.
+            # Drain the connection of data already on the wire to ensure we
+            # don't wind up sending a reset to the client.
             data = b'x'
             while data:
-                data = connection.recv(1024 * 1024)
+                try:
+                    data = connection.recv(1024, socket.MSG_DONTWAIT)
+                except OSError:
+                    break
 
             connection.close()
