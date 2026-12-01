@@ -1,6 +1,5 @@
 from datetime import date, datetime, timezone, timedelta
 from itertools import islice
-from http.client import RemoteDisconnected
 from pathlib import Path
 import time
 import urllib3

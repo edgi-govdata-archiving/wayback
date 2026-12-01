@@ -1,6 +1,7 @@
 import socket
 import struct
 import threading
+from typing import Optional
 
 
 class BadWebServer:
@@ -11,13 +12,13 @@ class BadWebServer:
     Based on https://alexwlchan.net/notes/2024/simulate-a-readerror-54-connection-reset/
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.socket = socket.socket()
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.handler_thread: threading.Thread | None = None
-        self.address: tuple[str, int] = ('127.0.0.1', 9000)
+        self.handler_thread: Optional[threading.Thread] = None
+        self.address: tuple = ('127.0.0.1', 9000)
 
-    def start(self) -> tuple[str, int]:
+    def start(self) -> tuple:
         self.socket.bind(('127.0.0.1', 0))
         self.address = self.socket.getsockname()
         self.handler_thread = threading.Thread(target=self.handle_traffic)
@@ -50,7 +51,7 @@ class ConnectionRefusedServer(BadWebServer):
     the port it would have used.
     """
 
-    def start(self) -> tuple[str, int]:
+    def start(self) -> tuple:
         address = super().start()
         self.stop()
         return address
