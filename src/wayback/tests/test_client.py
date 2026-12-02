@@ -923,3 +923,72 @@ class TestWaybackSession:
         assert 1.15 <= duration_with_limits <= 1.35
         assert 0.0 <= duration_without_limits <= 0.05
         assert 0.5 <= duration_with_limits_custom <= 0.55
+
+    def test_it_handles_gzip_content(self):
+        import socket
+        import gzip
+
+        def handler(socket: socket.socket):
+            socket.sendall(
+                b'\r\n'.join(
+                    [
+                        b'HTTP/1.1 200 OK',
+                        b'server: test',
+                        b'content-encoding: gzip',
+                        b'content-type: text/plain',
+                        b'',
+                        gzip.compress(b'Hello this is gzipped text'),
+                    ]
+                )
+            )
+
+        with test_server.SimpleTcpServer(handler=handler) as server:
+            session = WaybackSession()
+            response = session.get(server.http_url)
+            assert response.text == 'Hello this is gzipped text'
+
+    def test_it_handles_gzip_content_with_bad_headers(self):
+        import socket
+        import gzip
+
+        def handler(socket: socket.socket):
+            socket.sendall(
+                b'\r\n'.join(
+                    [
+                        b'HTTP/1.1 200 OK',
+                        b'server: test',
+                        b'content-encoding:',
+                        b'Content-Encoding: gzip',
+                        b'content-type: text/plain',
+                        b'',
+                        gzip.compress(b'Hello this is gzipped text'),
+                    ]
+                )
+            )
+
+        with test_server.SimpleTcpServer(handler=handler) as server:
+            session = WaybackSession()
+            response = session.get(server.http_url)
+            assert response.text == 'Hello this is gzipped text'
+
+    def test_it_handles_non_gzip_content_with_gzip_headers(self):
+        import socket
+
+        def handler(socket: socket.socket):
+            socket.sendall(
+                b'\r\n'.join(
+                    [
+                        b'HTTP/1.1 200 OK',
+                        b'server: test',
+                        b'content-encoding: gzip',
+                        b'content-type: text/plain',
+                        b'',
+                        b'Hello this is non-gzipped text',
+                    ]
+                )
+            )
+
+        with test_server.SimpleTcpServer(handler=handler) as server:
+            session = WaybackSession()
+            response = session.get(server.http_url)
+            assert response.text == 'Hello this is non-gzipped text'

@@ -1,7 +1,7 @@
 import socket
 import struct
 import threading
-from typing import Optional
+from typing import Callable, Optional
 
 
 class BadWebServer:
@@ -103,6 +103,48 @@ class EarlyDisconnectServer(BadWebServer):
                 connection, _ = self.socket.accept()
             except (ConnectionAbortedError, OSError):
                 break
+
+            try:
+                connection.shutdown(socket.SHUT_WR)
+            except OSError:
+                ...
+
+            # Drain the connection of data already on the wire to ensure we
+            # don't wind up sending a reset to the client.
+            data = b'x'
+            while data:
+                try:
+                    data = connection.recv(1024, socket.MSG_DONTWAIT)
+                except OSError:
+                    break
+
+            connection.close()
+
+
+class SimpleTcpServer(BadWebServer):
+    """
+    Extra-simple TCP server for tests. Provide a handler function that writes
+    to a socket connection representing the request via
+    ``SimpleTcpServer(handler=my_callable)`` or
+    ``server_instance.handler = my_callable``.
+    """
+
+    def __init__(self, *, handler: Callable[[socket.socket], None]) -> None:
+        self.handler = handler
+        super().__init__()
+
+    def handle_traffic(self) -> None:
+        if not callable(self.handler):
+            raise RuntimeError('You must set `server.handler` before starting the server')
+
+        self.socket.listen(1)
+        while True:
+            try:
+                connection, _ = self.socket.accept()
+            except (ConnectionAbortedError, OSError):
+                break
+
+            self.handler(connection)
 
             try:
                 connection.shutdown(socket.SHUT_WR)
