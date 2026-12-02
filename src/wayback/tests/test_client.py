@@ -1,6 +1,5 @@
 from datetime import date, datetime, timezone, timedelta
 from itertools import islice
-from http.client import RemoteDisconnected
 from pathlib import Path
 import time
 import urllib3
@@ -8,6 +7,7 @@ import pytest
 import requests
 from unittest import mock
 from .support import create_vcr
+from ..tests import test_server
 from .._utils import SessionClosedError
 from .._models import CdxRecord, Mode
 from .._client import WaybackSession, WaybackClient
@@ -750,35 +750,31 @@ class TestWaybackSession:
         assert response.status_code == 200
 
     def test_should_retry_connection_resets(self):
-        session = WaybackSession()
-        assert session.should_retry_error(
-            chain_exceptions(
-                ConnectionResetError(54, 'Connection reset by peer'),
-                urllib3.exceptions.ProtocolError('Connection aborted.'),
-                requests.exceptions.ConnectionError('Connection aborted.'),
-            )
-        )
+        with test_server.ConnectionResetServer() as server:
+            session = WaybackSession()
+            request = session.prepare_request(requests.Request('GET', server.http_url))
+            with pytest.raises(Exception) as info:
+                requests.Session.send.__call__(session, request)
+
+            assert session.should_retry_error(info.value)
 
     def test_should_retry_early_disconnections(self):
-        session = WaybackSession()
-        assert session.should_retry_error(
-            chain_exceptions(
-                RemoteDisconnected('Remote end closed connection without response'),
-                urllib3.exceptions.ProtocolError('Connection aborted.'),
-                requests.exceptions.ConnectionError('Connection aborted.'),
-            )
-        )
+        with test_server.EarlyDisconnectServer() as server:
+            session = WaybackSession()
+            request = session.prepare_request(requests.Request('GET', server.http_url))
+            with pytest.raises(Exception) as info:
+                requests.Session.send.__call__(session, request)
+
+            assert session.should_retry_error(info.value)
 
     def test_should_retry_refused_connections(self):
-        session = WaybackSession()
-        assert session.should_retry_error(
-            chain_exceptions(
-                ConnectionRefusedError(61, 'Connection refused'),
-                urllib3.exceptions.NewConnectionError(None, 'Failed to establish a new connection'),
-                urllib3.exceptions.MaxRetryError(None, 'http://test.com'),
-                requests.exceptions.ConnectionError('Max retries exceeded'),
-            )
-        )
+        with test_server.ConnectionRefusedServer() as server:
+            session = WaybackSession()
+            request = session.prepare_request(requests.Request('GET', server.http_url))
+            with pytest.raises(Exception) as info:
+                requests.Session.send.__call__(session, request)
+
+            assert session.should_retry_error(info.value)
 
     def test_should_not_retry_connection_pool_errors(self):
         """
@@ -786,20 +782,19 @@ class TestWaybackSession:
         itself is broken or prematurely closed, but we should not retry this.
         """
         session = WaybackSession()
-        # TODO: consider manually triggering this for real instead:
-        # adapter = session.adapters.get('https://')
-        # request = session.prepare_request(requests.Request('GET', 'https://epa.gov/'))
-        # pool = adapter.get_connection_with_tls_context(request, True)
-        # pool.close()
-        # session.send(request)
-        assert not session.should_retry_error(
-            chain_exceptions(
-                urllib3.exceptions.ClosedPoolError(None, 'Pool is closed.'),
-                requests.exceptions.ConnectionError(
-                    "HTTPSConnectionPool(host='epa.gov', port=443): Pool is closed."
-                ),
-            )
-        )
+        adapter = session.adapters.get('https://')
+        assert adapter
+
+        request = session.prepare_request(requests.Request('GET', 'https://epa.gov/'))
+        pool = adapter.get_connection_with_tls_context(request, True)
+        pool.close()
+
+        # In requests v2.30+ and urllib2 v2.x, this should raise a
+        # requests.ConnectionError wrapping a urllib3.ClosedPoolError.
+        with pytest.raises(requests.exceptions.ConnectionError) as info:
+            requests.Session.send.__call__(session, request)
+
+        assert not session.should_retry_error(info.value)
 
     def test_should_not_retry_unknown_requests_connection_errors(self):
         """
